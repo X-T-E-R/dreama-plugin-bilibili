@@ -2095,6 +2095,38 @@
       ]
     }
   },
+  "searchPage2": {
+    "code": 0,
+    "message": "0",
+    "ttl": 1,
+    "data": {
+      "seid": "fake-seid",
+      "page": 2,
+      "pagesize": 20,
+      "numResults": 42,
+      "numPages": 3,
+      "result": [
+        {
+          "type": "video",
+          "id": 880005,
+          "author": "搜索UP",
+          "mid": 47,
+          "typename": "科技",
+          "aid": 880006,
+          "bvid": "BV1d3Bili006",
+          "title": "深度测试：<em class=\"keyword\">深度</em>搜索结果第二页",
+          "description": "搜索结果描述。",
+          "pic": "//i0.hdslb.com/bfs/archive/search-1.jpg",
+          "play": 12345,
+          "video_review": 100,
+          "pubdate": 1700000500,
+          "duration": "10:00",
+          "is_pay": 0,
+          "badgepay": false
+        }
+      ]
+    }
+  },
   "bangumiSearch": {
     "code": 0,
     "message": "0",

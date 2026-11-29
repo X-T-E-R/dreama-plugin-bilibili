@@ -1,0 +1,16 @@
+{
+  "name": "dreama-plugin-bilibili",
+  "private": true,
+  "description": "Bilibili source plugin for Dreama",
+  "license": "GPL-3.0-or-later",
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "check": "node \"${PLUGIN_KIT_DIR:-../dreama/tools/plugin-kit}/bin/d3plugin.js\" check .",
+    "pack": "node \"${PLUGIN_KIT_DIR:-../dreama/tools/plugin-kit}/bin/d3plugin.js\" pack . -o dist/bilibili.d3plugin",
+    "serve": "node \"${PLUGIN_KIT_DIR:-../dreama/tools/plugin-kit}/bin/d3plugin.js\" serve . --port 8787"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
