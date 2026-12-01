@@ -206,9 +206,20 @@ function bvidFromUri(value) {
 
 function parseVideoId(itemId) {
   const parts = String(itemId || '').split(':');
-  const bvid = bvidFromUri(parts[1] || '');
-  const page = parts[2] ? Math.max(1, parseInt(parts[2], 10) || 1) : 1;
-  return { bvid, page };
+  const bvid = parts[0] === 'v' && /^BV[0-9A-Za-z]{10}$/.test(parts[1] || '') ? parts[1] : '';
+  if (!bvid || parts.length > 3) return { bvid: '', page: NaN, explicit: false, invalid: true };
+  if (parts.length === 2) return { bvid, page: 1, explicit: false, invalid: false };
+  if (/^[1-9]\d*$/.test(parts[2])) return { bvid, page: Number(parts[2]), explicit: true, invalid: false };
+  return { bvid, page: NaN, explicit: true, invalid: true };
+}
+
+function resolveVideoPage(ctx, view, parsed) {
+  const pages = view.pages.length > 0
+    ? view.pages
+    : (view.cid ? [{ page: 1, cid: view.cid, durationMs: view.durationMs, part: '' }] : []);
+  const selected = parsed.explicit ? pages.find((p) => p.page === parsed.page) : pages[0];
+  if (!selected || !selected.cid) throw new ctx.Error('NotFound', ctx.t('err_not_found'));
+  return selected;
 }
 
 function deviceCodecs(ctx) {
@@ -465,7 +476,6 @@ function mapVideoDetail(ctx, view) {
       index: p.page,
     })));
   } else if (view.seasonEpisodes.length > 0) {
-    item.childCount = view.seasonEpisodes.length;
     item.episodes = uniqueById(view.seasonEpisodes.map((e, i) => ({
       id: e.id,
       kind: 'episode',
@@ -476,6 +486,7 @@ function mapVideoDetail(ctx, view) {
       parentId: `v:${view.bvid}`,
       index: i + 1,
     })));
+    item.childCount = item.episodes.length;
   }
 
   if (view.owner) {
@@ -739,28 +750,29 @@ async function fetchSeasonByEp(ctx, epId) {
 /* playback metadata                                                   */
 /* ------------------------------------------------------------------ */
 
-function nextVideoId(view, page) {
+function nextVideoId(view, page, cid) {
   const index = view.pages.findIndex((p) => p.page === page);
   if (index >= 0 && index + 1 < view.pages.length) {
     return `v:${view.bvid}:${view.pages[index + 1].page}`;
   }
-  const sIndex = view.seasonEpisodes.findIndex((e) => e.bvid === view.bvid);
+  let sIndex = view.seasonEpisodes.findIndex((e) => e.bvid === view.bvid && e.cid === cid);
+  if (sIndex < 0) {
+    const sameBv = view.seasonEpisodes.reduce((acc, e, i) => (e.bvid === view.bvid ? acc.concat(i) : acc), []);
+    if (sameBv.length === 1) sIndex = sameBv[0];
+  }
   if (sIndex >= 0 && sIndex + 1 < view.seasonEpisodes.length) {
-    return view.seasonEpisodes[sIndex + 1].id;
+    const nextEp = view.seasonEpisodes[sIndex + 1];
+    if (nextEp.bvid !== view.bvid) return nextEp.id;
   }
   return undefined;
 }
 
 async function metaForVideo(ctx, itemId) {
-  const { bvid, page } = parseVideoId(itemId);
-  if (!bvid) throw new ctx.Error('NotFound', ctx.t('err_not_found'));
+  const parsed = parseVideoId(itemId);
+  if (parsed.invalid) throw new ctx.Error('NotFound', ctx.t('err_not_found'));
+  const bvid = parsed.bvid;
   const view = await fetchView(ctx, bvid);
-  const pages =
-    view.pages.length > 0
-      ? view.pages
-      : [{ page: 1, cid: view.cid, durationMs: view.durationMs, part: '' }];
-  const selected = pages.find((p) => p.page === page) || pages[0];
-  if (!selected || !selected.cid) throw new ctx.Error('NotFound', ctx.t('err_not_found'));
+  const selected = resolveVideoPage(ctx, view, parsed);
   return {
     kind: 'ugc',
     aid: view.aid,
@@ -769,7 +781,7 @@ async function metaForVideo(ctx, itemId) {
     page: selected.page,
     durationMs: selected.durationMs || view.durationMs,
     title: selected.page > 1 ? `${view.title} · P${selected.page}` : view.title,
-    next: nextVideoId(view, selected.page),
+    next: nextVideoId(view, selected.page, selected.cid),
     session: `v-${bvid}-${selected.cid}`,
   };
 }
@@ -1604,12 +1616,12 @@ export default {
     const id = String(itemId || '');
 
     if (id.indexOf('v:') === 0) {
-      const { bvid, page } = parseVideoId(id);
-      if (!bvid) throw new ctx.Error('NotFound', ctx.t('err_not_found'));
+      const parsed = parseVideoId(id);
+      if (parsed.invalid) throw new ctx.Error('NotFound', ctx.t('err_not_found'));
+      const bvid = parsed.bvid;
       const view = await fetchView(ctx, bvid);
-      if (page > 1) {
-        const p = view.pages.find((x) => x.page === page);
-        if (!p) throw new ctx.Error('NotFound', ctx.t('err_not_found'));
+      if (parsed.explicit) {
+        const p = resolveVideoPage(ctx, view, parsed);
         const item = {
           id: `v:${bvid}:${p.page}`,
           kind: 'episode',

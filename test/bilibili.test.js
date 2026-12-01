@@ -451,3 +451,82 @@ test('bilibili plugin passes static check and recorded anonymous + QR login flow
   }
 });
 
+test('strict explicit page resolution, watch-state card ID preservation, and cid-based season next', async () => {
+  const mkView = (bvid, aid, pages, eps = null) => ({
+    code: 0, message: '0',
+    data: {
+      aid, bvid, cid: pages[0].cid, videos: pages.length, tname: '科技', title: `视频 ${bvid}`,
+      duration: pages.reduce((s, p) => s + p.duration, 0), owner: { mid: 42, name: 'UP主' },
+      stat: { view: 100, danmaku: 10, like: 5 }, pages,
+      ...(eps ? { ugc_season: { id: 1, title: '合集', sections: [{ id: 1, title: '正片', episodes: eps }] } } : {}),
+    },
+  });
+  const mkEp = (bvid, cid, title, page = 1) => ({
+    bvid, cid, title, arc: { bvid, title, duration: 300 },
+    page: { cid, page, part: title, duration: 300 },
+  });
+  const multiSeason = [
+    mkEp('BV1d3Multi01', 9101, '多P第一集', 1),
+    mkEp('BV1d3Multi01', 9102, '多P第二集', 2),
+    mkEp('BV1d3Next001', 9201, '合集下一集', 1),
+  ];
+  const views = {
+    BV1d3Multi01: mkView('BV1d3Multi01', 101, [{ cid: 9101, page: 1, part: '上', duration: 300 }, { cid: 9102, page: 2, part: '下', duration: 300 }], multiSeason),
+    BV1d3Amb0001: mkView('BV1d3Amb0001', 107, [{ cid: 9701, page: 1, part: 'P1', duration: 300 }, { cid: 9702, page: 2, part: 'P2', duration: 300 }, { cid: 9703, page: 3, part: 'P3', duration: 300 }], [mkEp('BV1d3Amb0001', 9701, 'A1', 1), mkEp('BV1d3Amb0001', 9702, 'A2', 2), mkEp('BV1d3Next001', 9201, '下', 1)]),
+    BV1d3Next001: mkView('BV1d3Next001', 102, [{ cid: 9201, page: 1, part: '终', duration: 300 }], multiSeason),
+    BV1d3Single1: mkView('BV1d3Single1', 106, [{ cid: 9601, page: 1, part: '正片', duration: 300 }]),
+  };
+  const playedCids = [];
+  const loaded = await loadPluginSource(BILI_PLUGIN_DIR);
+  const host = new QuickJsPluginHost({
+    manifest: loaded.manifest, mainJs: loaded.mainJs, locale: loaded.locale,
+    storage: new PluginStorage(), config: { quality: 'auto' },
+    device: { appVersion: '1.0.0', locale: 'zh-CN', model: 'kit', maxWidth: 3840, maxHeight: 2160, codecs: ['avc'], hdr: false },
+    dnsResolver: async () => ['104.16.0.1'],
+    transportOverride: async ({ url }) => {
+      const p = url.pathname;
+      const qs = url.searchParams;
+      const json = (data) => ({ status: 200, headers: { 'content-type': 'application/json' }, setCookies: [], body: Buffer.from(JSON.stringify(data), 'utf8') });
+      if (p === '/x/web-interface/nav') return json(BILI_FIXTURES.navAnonymous);
+      if (p === '/x/web-interface/view') return json(views[qs.get('bvid')] || BILI_FIXTURES.views[qs.get('bvid')] || BILI_FIXTURES.notFound);
+      if (p === '/x/web-interface/archive/related') return json({ code: 0, data: [] });
+      if (p === '/x/player/wbi/playurl') { playedCids.push(Number(qs.get('cid'))); return json(BILI_FIXTURES.ugcPlayurl); }
+      return json({ code: -404, message: `unexpected ${p}` });
+    },
+    logSink: () => {},
+  });
+  try {
+    // Recorded season cards preserve exact bare `v:<bvid>` IDs so local WatchHistory resume stays intact
+    const recordedSeason = await host.invoke('detail', { itemId: 'v:BV1d3Bili003' });
+    assert.deepEqual(recordedSeason.episodes.map((e) => e.id), ['v:BV1d3Bili003', 'v:BV1d3Bili004']);
+    assert.equal(recordedSeason.childCount, 2);
+
+    // Explicit `:1` resolves as an episode; P1 -> P2 -> next season BV by exact CID
+    const p1Detail = await host.invoke('detail', { itemId: 'v:BV1d3Multi01:1' });
+    assert.equal(p1Detail.kind, 'episode');
+    assert.equal(p1Detail.id, 'v:BV1d3Multi01:1');
+    assert.equal((await host.invoke('playback', { itemId: 'v:BV1d3Multi01:1' })).next, 'v:BV1d3Multi01:2');
+    const pbP2 = await host.invoke('playback', { itemId: 'v:BV1d3Multi01:2' });
+    assert.equal(pbP2.next, 'v:BV1d3Next001');
+    assert.deepEqual(playedCids.slice(-2), [9101, 9102]);
+    assert.equal((await host.invoke('playback', { itemId: pbP2.next })).next, undefined);
+    assert.equal(playedCids.at(-1), 9201);
+
+    // Ambiguous duplicate BV on a page absent from ugc_season never guesses a wrong successor
+    assert.equal((await host.invoke('playback', { itemId: 'v:BV1d3Amb0001:3' })).next, undefined);
+
+    // Invalid or out-of-range explicit page targets fail consistently with NotFound
+    for (const bad of ['v:BV1d3Multi01:99', 'v:BV1d3Multi01:0', 'v:BV1d3Multi01:abc', 'v:BV1d3Multi01:1:2']) {
+      await assert.rejects(() => host.invoke('detail', { itemId: bad }), (e) => e instanceof PluginCallError && e.code === 'NotFound');
+      await assert.rejects(() => host.invoke('playback', { itemId: bad }), (e) => e instanceof PluginCallError && e.code === 'NotFound');
+    }
+
+    // Bare single-page control remains a top-level `video` with no spurious `next`
+    assert.equal((await host.invoke('detail', { itemId: 'v:BV1d3Single1' })).kind, 'video');
+    assert.equal((await host.invoke('playback', { itemId: 'v:BV1d3Single1' })).next, undefined);
+    assert.equal(playedCids.at(-1), 9601);
+  } finally {
+    await host.dispose();
+  }
+});
+
