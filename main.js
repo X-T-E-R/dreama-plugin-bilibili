@@ -15,8 +15,9 @@
 // - The WBI signature (w_rid/wts) is required by playurl and search; it is
 //   derived from /x/web-interface/nav as documented by bilibili-API-collect and
 //   implemented by third-party clients such as BBDown.
-// - Danmaku is intentionally not implemented: x/v1/dm/list.so always returns
-//   deflate-compressed XML and the sandbox has no inflate primitive.
+// - Danmaku reads uncompressed 6-minute protobuf segments from
+//   /x/v2/dm/web/seg.so and maps them onto host-requested [fromMs, toMs) windows
+//   with strict wire validation, byte/item caps, and a bounded 4-segment LRU.
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
@@ -33,6 +34,14 @@ const CACHE_MAX = 64;
 const META_TTL_MS = 30 * 60 * 1000;
 const FAV_TTL_MS = 10 * 60 * 1000;
 const PLAY_URL_TTL_MS = 90 * 60 * 1000;
+const DM_SEG_DURATION_MS = 360 * 1000;
+const DM_MAX_SEG_BYTES = 2 * 1024 * 1024;
+const DM_MAX_SEG_ITEMS = 3000;
+const DM_MAX_WINDOW_ITEMS = 2000;
+const DM_MAX_TEXT_CHARS = 256;
+const DM_CACHE_MAX = 4;
+const DM_CACHE_TTL_MS = 10 * 60 * 1000;
+const DM_MAX_SEGMENTS_PER_CALL = 3;
 
 const QN_BY_CONFIG = { auto: 80, '1080': 80, '720': 64, '480': 32, '360': 16 };
 const QUALITY_LABELS = {
@@ -84,6 +93,7 @@ const REGIONS = [
 ];
 
 const cache = new Map();
+const dmCache = new Map();
 let wbiKey = null;
 
 /* ------------------------------------------------------------------ */
@@ -337,6 +347,250 @@ async function requestJson(ctx, url, opts = {}) {
   } catch (err) {
     throw new ctx.Error('Unavailable', ctx.t('err_unexpected'));
   }
+}
+
+/* ------------------------------------------------------------------ */
+/* danmaku (seg.so protobuf)                                           */
+/* ------------------------------------------------------------------ */
+
+function dmCacheGet(key) {
+  const entry = dmCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.at > DM_CACHE_TTL_MS) {
+    dmCache.delete(key);
+    return null;
+  }
+  dmCache.delete(key);
+  dmCache.set(key, entry);
+  return entry.value;
+}
+
+function dmCacheSet(key, value) {
+  if (dmCache.has(key)) dmCache.delete(key);
+  dmCache.set(key, { at: Date.now(), value });
+  while (dmCache.size > DM_CACHE_MAX) {
+    dmCache.delete(dmCache.keys().next().value);
+  }
+}
+
+function readVarintStrict(u8, pos, end) {
+  let val = 0;
+  let mult = 1;
+  let overflow = false;
+  for (let count = 0; count < 10; count++) {
+    if (pos >= end) throw new Error('truncated protobuf varint');
+    const b = u8[pos++];
+    if (count === 9 && (b & 0xfe) !== 0) {
+      throw new Error('protobuf varint overflow');
+    }
+    if (count < 7) {
+      val += (b & 0x7f) * mult;
+      mult *= 128;
+    } else {
+      overflow = true;
+    }
+    if ((b & 0x80) === 0) return { val, pos, overflow };
+  }
+  throw new Error('protobuf varint exceeds 10 bytes');
+}
+
+function readLengthStrict(u8, pos, end) {
+  const res = readVarintStrict(u8, pos, end);
+  if (res.overflow || res.val < 0 || res.pos + res.val > end) {
+    throw new Error('truncated protobuf length-delimited field');
+  }
+  return { len: res.val, pos: res.pos };
+}
+
+function skipWireFieldStrict(u8, wireType, pos, end) {
+  if (wireType === 0) return readVarintStrict(u8, pos, end).pos;
+  if (wireType === 1) {
+    if (pos + 8 > end) throw new Error('truncated protobuf 64-bit field');
+    return pos + 8;
+  }
+  if (wireType === 2) {
+    const res = readLengthStrict(u8, pos, end);
+    return res.pos + res.len;
+  }
+  if (wireType === 5) {
+    if (pos + 4 > end) throw new Error('truncated protobuf 32-bit field');
+    return pos + 4;
+  }
+  throw new Error(`unsupported protobuf wire type ${wireType}`);
+}
+
+function mapDanmakuMode(rawMode) {
+  if (rawMode === 1 || rawMode === 2 || rawMode === 3) return 'scroll';
+  if (rawMode === 4) return 'bottom';
+  if (rawMode === 5) return 'top';
+  return null;
+}
+
+function formatDanmakuColor(rgb) {
+  const n = (rgb >>> 0) & 0xffffff;
+  return `#${n.toString(16).padStart(6, '0').toUpperCase()}`;
+}
+
+function decodeDanmakuElem(u8, start, end, decoder) {
+  let pos = start;
+  let timeMs = 0;
+  let timeValid = true;
+  let rawMode = 1;
+  let color = 0xffffff;
+  let text = '';
+  while (pos < end) {
+    const tagRes = readVarintStrict(u8, pos, end);
+    if (tagRes.overflow || tagRes.val > 0xffffffff) throw new Error('invalid protobuf tag');
+    pos = tagRes.pos;
+    const field = Math.floor(tagRes.val / 8);
+    const wire = tagRes.val & 7;
+    if (field < 1) throw new Error('invalid protobuf field number');
+    if (field === 2 && wire === 0) {
+      const r = readVarintStrict(u8, pos, end);
+      timeValid = !r.overflow && Number.isFinite(r.val) && r.val >= 0;
+      timeMs = r.val;
+      pos = r.pos;
+    } else if (field === 3 && wire === 0) {
+      const r = readVarintStrict(u8, pos, end);
+      rawMode = r.overflow ? -1 : r.val;
+      pos = r.pos;
+    } else if (field === 5 && wire === 0) {
+      const r = readVarintStrict(u8, pos, end);
+      color = (r.val >>> 0) & 0xffffff;
+      pos = r.pos;
+    } else if (field === 7 && wire === 2) {
+      const r = readLengthStrict(u8, pos, end);
+      text = decoder.decode(u8.subarray(r.pos, r.pos + r.len));
+      pos = r.pos + r.len;
+    } else {
+      pos = skipWireFieldStrict(u8, wire, pos, end);
+    }
+  }
+  if (!timeValid) return null;
+  const mode = mapDanmakuMode(rawMode);
+  if (!mode) return null;
+  const cleaned = cleanText(text).slice(0, DM_MAX_TEXT_CHARS);
+  if (!cleaned) return null;
+  return { timeMs, text: cleaned, color: formatDanmakuColor(color), mode };
+}
+
+function validateWireMessageStrict(u8, start, end) {
+  let pos = start;
+  while (pos < end) {
+    const tagRes = readVarintStrict(u8, pos, end);
+    if (tagRes.overflow || tagRes.val > 0xffffffff) throw new Error('invalid protobuf tag');
+    pos = tagRes.pos;
+    const field = Math.floor(tagRes.val / 8);
+    const wire = tagRes.val & 7;
+    if (field < 1) throw new Error('invalid protobuf field number');
+    pos = skipWireFieldStrict(u8, wire, pos, end);
+  }
+}
+
+function decodeDmSegReply(u8) {
+  if (u8.byteLength > DM_MAX_SEG_BYTES) {
+    throw new Error('danmaku segment exceeds size cap');
+  }
+  const decoder = new TextDecoder();
+  const out = [];
+  let pos = 0;
+  const end = u8.length;
+  while (pos < end) {
+    const tagRes = readVarintStrict(u8, pos, end);
+    if (tagRes.overflow || tagRes.val > 0xffffffff) throw new Error('invalid protobuf tag');
+    pos = tagRes.pos;
+    const field = Math.floor(tagRes.val / 8);
+    const wire = tagRes.val & 7;
+    if (field < 1) throw new Error('invalid protobuf field number');
+    if (field === 1 && wire === 2) {
+      const lenRes = readLengthStrict(u8, pos, end);
+      const elemEnd = lenRes.pos + lenRes.len;
+      if (out.length < DM_MAX_SEG_ITEMS) {
+        const item = decodeDanmakuElem(u8, lenRes.pos, elemEnd, decoder);
+        if (item) out.push(item);
+      } else {
+        validateWireMessageStrict(u8, lenRes.pos, elemEnd);
+      }
+      pos = elemEnd;
+    } else {
+      pos = skipWireFieldStrict(u8, wire, pos, end);
+    }
+  }
+  out.sort((a, b) => a.timeMs - b.timeMs);
+  return out;
+}
+
+async function fetchDanmakuSegment(ctx, cid, segIdx) {
+  const key = `${cid}:${segIdx}`;
+  const hit = dmCacheGet(key);
+  if (hit) return hit;
+
+  const url = `${API}/x/v2/dm/web/seg.so?type=1&oid=${encodeURIComponent(cid)}&segment_index=${segIdx}`;
+  const headers = {
+    'User-Agent': UA,
+    Referer: REFERER,
+    Accept: 'application/octet-stream, */*',
+    'Accept-Language': 'zh-CN,zh;q=0.9',
+  };
+  const session = await getSession(ctx);
+  if (session) headers.Cookie = sessionCookie(session);
+
+  let resp;
+  try {
+    resp = await ctx.fetch(url, { method: 'GET', headers });
+  } catch (err) {
+    ctx.log.warn(`bilibili danmaku fetch failed (${pathOf(url)}): ${err.message || err}`);
+    throw new ctx.Error('Unavailable', ctx.t('err_network'));
+  }
+
+  if (resp.status === 412) {
+    throw new ctx.Error('RateLimited', ctx.t('err_risk_control'), { retryAfterSec: 60 });
+  }
+  if (resp.status === 429) {
+    const retry = parseInt(resp.headers['retry-after'] || '30', 10);
+    throw new ctx.Error('RateLimited', ctx.t('err_rate_limited'), {
+      retryAfterSec: Number.isFinite(retry) ? retry : 30,
+    });
+  }
+  if (resp.status === 401 || resp.status === 403) {
+    throw new ctx.Error('Forbidden', ctx.t('err_forbidden'));
+  }
+  if (resp.status === 404) throw new ctx.Error('NotFound', ctx.t('err_not_found'));
+  if (resp.status >= 500) throw new ctx.Error('Unavailable', ctx.t('err_network'));
+  if (resp.status < 200 || resp.status >= 300) {
+    throw new ctx.Error('Internal', `${ctx.t('err_unexpected')}（HTTP ${resp.status}）`);
+  }
+
+  const raw = resp.bytes();
+  const u8 = raw instanceof Uint8Array
+    ? raw
+    : (raw instanceof ArrayBuffer ? new Uint8Array(raw) : new Uint8Array(0));
+  if (u8.byteLength > DM_MAX_SEG_BYTES) {
+    throw new ctx.Error('Unavailable', ctx.t('err_unexpected'));
+  }
+  const contentType = String(resp.headers['content-type'] || '').toLowerCase();
+  if (contentType.includes('application/json')) {
+    let j;
+    try {
+      j = JSON.parse(new TextDecoder().decode(u8));
+    } catch {
+      throw new ctx.Error('Unavailable', ctx.t('err_unexpected'));
+    }
+    if (j && typeof j.code === 'number' && j.code !== 0) {
+      mapApiCode(ctx, j.code, j.message);
+    }
+    throw new ctx.Error('Unavailable', ctx.t('err_unexpected'));
+  }
+
+  let items;
+  try {
+    items = u8.byteLength === 0 ? [] : decodeDmSegReply(u8);
+  } catch (err) {
+    ctx.log.warn(`bilibili danmaku decode failed (cid=${cid} seg=${segIdx}): ${err.message || err}`);
+    throw new ctx.Error('Unavailable', ctx.t('err_unexpected'));
+  }
+  dmCacheSet(key, items);
+  return items;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1687,6 +1941,45 @@ export default {
     const subtitles = await buildSubtitles(ctx, meta);
     if (subtitles.length > 0) result.subtitles = subtitles;
     return result;
+  },
+
+  async danmaku(ctx, { itemId, fromMs = 0, toMs = null } = {}) {
+    const meta = await playbackMeta(ctx, itemId);
+    if (!meta || !meta.cid) throw new ctx.Error('NotFound', ctx.t('err_not_found'));
+    const rawStart = Number(fromMs);
+    const winStart = Number.isFinite(rawStart) ? Math.max(0, Math.floor(rawStart)) : 0;
+    let winEnd;
+    if (toMs !== null && toMs !== undefined) {
+      const rawEnd = Number(toMs);
+      if (!Number.isFinite(rawEnd) || rawEnd <= winStart) return [];
+      winEnd = Math.floor(rawEnd);
+    } else {
+      winEnd = winStart + 60_000;
+    }
+
+    const firstSeg = Math.floor(winStart / DM_SEG_DURATION_MS) + 1;
+    const lastSeg = Math.min(
+      firstSeg + DM_MAX_SEGMENTS_PER_CALL - 1,
+      Math.floor((winEnd - 1) / DM_SEG_DURATION_MS) + 1,
+    );
+
+    const out = [];
+    for (let segIdx = firstSeg; segIdx <= lastSeg; segIdx++) {
+      const list = await fetchDanmakuSegment(ctx, meta.cid, segIdx);
+      let taken = 0;
+      for (const item of list) {
+        if (item.timeMs < winStart) continue;
+        if (item.timeMs >= winEnd) break;
+        out.push(item);
+        taken++;
+        if (taken >= DM_MAX_WINDOW_ITEMS) break;
+      }
+    }
+    if (firstSeg !== lastSeg) {
+      out.sort((a, b) => a.timeMs - b.timeMs);
+      if (out.length > DM_MAX_WINDOW_ITEMS) out.length = DM_MAX_WINDOW_ITEMS;
+    }
+    return out;
   },
 
   async search(ctx, { query = '', cursor = null, kind = null } = {}) {

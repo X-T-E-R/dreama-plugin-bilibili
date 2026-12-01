@@ -13,6 +13,7 @@
     "progress",
     "favorites",
     "subtitles",
+    "danmaku",
     "categories"
   ],
   "permissions": {

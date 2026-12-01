@@ -101,6 +101,21 @@ test('bilibili plugin passes static check and recorded anonymous + QR login flow
     if (p === '/x/player/wbi/v2') {
       return json({ code: 0, data: { subtitle: { subtitles: [] } } });
     }
+    if (p === '/x/v2/dm/web/seg.so') {
+      // Minimal synthetic DmSegMobileReply: 1 scroll danmaku at 5000ms ("你好")
+      const content = Buffer.from('你好', 'utf8');
+      const elem = Buffer.concat([
+        Buffer.from([0x10, 0x88, 0x27, 0x18, 0x01, 0x28, 0xff, 0xff, 0xff, 0x07, 0x3a, content.length]),
+        content,
+      ]);
+      const reply = Buffer.concat([Buffer.from([0x0a, elem.length]), elem]);
+      return {
+        status: 200,
+        headers: { 'content-type': 'application/octet-stream' },
+        setCookies: [],
+        body: reply,
+      };
+    }
     if (p === '/pgc/web/rank/list') {
       return json(qs.get('season_type') === '2' ? BILI_FIXTURES.pgcRankMovie : BILI_FIXTURES.pgcRank);
     }
